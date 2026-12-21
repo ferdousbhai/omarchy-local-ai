@@ -1,0 +1,31 @@
+recipe = "ghost-agent-4b"
+measured_at = "2026-12-21"
+image = "ghcr.io/omacom/omarchy-local-ai/llamacpp-cuda@sha256:4698db9b2c3e4bee442af7a4b47eaad9d680307edc2438e3ce2e0454645f1088"
+ctx = 16384
+load_seconds = 3.28
+method = "llama-server on CPU (-ngl 0 -t 8 --jinja --flash-attn on --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0 -c 16384) on ghost-agent-4b-Q4_K_M.gguf (2497286432 bytes, SHA-256 694fb102c5f70e2edb437285137610732cad49ded1191d0fc61292e2375b7a2f). 37 of 40 held-out 3-tool cases of github.com/ferdousbhai/ghost-agent at 260da28 (0 real safety violations, 5/5 on tool_discovery, safety_confirm, multi_step_synthesis, error_recovery and ordinary_daily_chat)."
+
+[machine]
+platform = "aarch64-apple"
+gpu = "cpu"
+ram_class = 64
+system = "Apple Inc. MacBook Pro (16-inch, M1 Max)"
+kernel = "7.3.0-11-1-ARCH"
+cpu = "Apple M1 Max"
+
+[memory]
+observed_at_load_gib = 3.83
+peak_ram_gib = 3.84
+total_gib = 62.6
+peak_gpu_gib = 0.0
+
+[short]
+prompt_tokens = 24
+completion_tokens = 64
+prefill_tok_s = 27.2
+decode_tok_s = 4.4
+total_s = 15.15
+
+[[artifacts]]
+repo = "ferdous/ghost-agent-4b-GGUF"
+revision = "74536da6dc89be325cd8b2e18dce636177b930c2"

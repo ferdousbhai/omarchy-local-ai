@@ -335,6 +335,7 @@ music = ["ace-step-1.5-turbo-acestep-cuda-x86"]
 [[class]]
 gpu = "cpu"
 ram_class = 32
+recipes = ["ghost-agent-4b"]
 decisions = ["ghost-decision-0.8b"]
 [class.voice]
 ar = ["whisper-small-ar-cpu-voice"]

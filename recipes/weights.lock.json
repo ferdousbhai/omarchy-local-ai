@@ -2993,6 +2993,13 @@
         "size": 7470294
       }
     ],
+    "ferdous/ghost-agent-4b-GGUF@74536da6dc89be325cd8b2e18dce636177b930c2": [
+      {
+        "path": "ghost-agent-4b-Q4_K_M.gguf",
+        "sha256": "694fb102c5f70e2edb437285137610732cad49ded1191d0fc61292e2375b7a2f",
+        "size": 2497286432
+      }
+    ],
     "ferdous/ghost-decision-0.8b-GGUF@538d9c86bae4a89ed9b413226da9ce9cedd714b6": [
       {
         "path": "ghost-decision-0.8b-Q8_0.gguf",

@@ -1,0 +1,29 @@
+# Ghost Agent 4B: 2.33 GiB Q4_K_M local 3-tool assistant (bash, edit_file, ask_question)
+# for Ghost on ordinary 8-16 GB computers. An Apache-2.0 BF16 LoRA fine-tune of
+# Qwen/Qwen3-4B-Instruct-2507 trained on 1,250 zero-PII multi-turn trajectories.
+name = "Ghost Agent 4B"
+vendor = "omarchy"
+runtime = "llamacpp-cpu"
+architecture = "dense"
+# What a setup downloads: the one file pinned below, not the runtime image.
+download_gib = 2.33
+
+[[hardware]]
+gpu = "cpu"
+measured = "measurements/ghost-agent-4b-cpu.toml"
+
+[[artifacts]]
+repo = "ferdous/ghost-agent-4b-GGUF"
+revision = "74536da6dc89be325cd8b2e18dce636177b930c2"
+license = "apache-2.0"
+files = ["ghost-agent-4b-Q4_K_M.gguf"]
+model = "ghost-agent-4b-Q4_K_M.gguf"
+
+[server]
+args = ["--jinja", "--flash-attn", "on", "--parallel", "1", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+
+# Measured: 3.84 GiB peak RSS at 16K context with q8_0 KV cache (2.33 GiB mapped weights included).
+[[variant]]
+ctx = 16384
+peak_ram_gib = 4
+peak_gpu_gib = 0
