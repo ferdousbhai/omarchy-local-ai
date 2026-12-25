@@ -14,7 +14,7 @@ measured = "measurements/ghost-agent-4b-cpu.toml"
 
 [[artifacts]]
 repo = "ferdous/ghost-agent-4b-GGUF"
-revision = "74536da6dc89be325cd8b2e18dce636177b930c2"
+revision = "da2df03506a1a027acac19fd0b7132c4ad505dc5"
 license = "apache-2.0"
 files = ["ghost-agent-4b-Q4_K_M.gguf"]
 model = "ghost-agent-4b-Q4_K_M.gguf"

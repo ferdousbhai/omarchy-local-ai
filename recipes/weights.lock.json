@@ -2993,11 +2993,23 @@
         "size": 7470294
       }
     ],
-    "ferdous/ghost-agent-4b-GGUF@74536da6dc89be325cd8b2e18dce636177b930c2": [
+    "ferdous/ghost-agent-4b-GGUF@da2df03506a1a027acac19fd0b7132c4ad505dc5": [
       {
         "path": "ghost-agent-4b-Q4_K_M.gguf",
         "sha256": "694fb102c5f70e2edb437285137610732cad49ded1191d0fc61292e2375b7a2f",
         "size": 2497286432
+      }
+    ],
+    "ferdous/ghost-agent-e4b-GGUF@7d9253430584b809943527021fb4710eac63717f": [
+      {
+        "path": "ghost-agent-e4b-Q4_K_M.gguf",
+        "sha256": "d9b7da32e6c1897568bb088f0c49ae20074031bf66b51ab8828d2f55bea468a6",
+        "size": 5302281824
+      },
+      {
+        "path": "mmproj-ghost-agent-e4b-F16.gguf",
+        "sha256": "b22a94cd1fb13da40ae4cb169a9a393e967e0b619a0a64b1767c9e2be6d34ea6",
+        "size": 990372192
       }
     ],
     "ferdous/ghost-decision-0.8b-GGUF@538d9c86bae4a89ed9b413226da9ce9cedd714b6": [
