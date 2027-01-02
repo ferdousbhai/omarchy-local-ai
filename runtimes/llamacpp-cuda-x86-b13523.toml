@@ -23,6 +23,7 @@ reserved = ["--host", "--port", "--api-key", "--api-key-file", "--offline", "--w
 [inputs]
 model = { arg = "--model" }
 draft = { arg = "--model-draft" }
+lora = { arg = "--lora" }
 ctx = { arg = "--ctx-size" }
 alias = { arg = "--alias" }
 key = { env = "LLAMA_API_KEY" }

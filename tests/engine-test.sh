@@ -6,7 +6,7 @@ ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export HOME="$scratch" ENGINE_ROOT="$ROOT" PYTHONDONTWRITEBYTECODE=1
-export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
 
 python3 -I <<'PY'
 import copy
@@ -3733,5 +3733,235 @@ for caddyfile in caddyfiles:
   needed = {"admin off", "auto_https off", "persist_config off", "storage_clean_interval off"}
   check(f"{rel} disables admin, auto HTTPS, config persistence and storage cleaning for read-only root",
         needed.issubset(opts), f"missing {sorted(needed - opts)}")
+
+# Optional per-recipe user GGUF --lora adapter overlay under $STATE_DIR/adapters/<recipe_id>/:
+# weights.lock.json stays untouched, valid GGUF + matching base_revision & sha256 mounts
+# /adapters/active.gguf:ro and passes --lora /adapters/active.gguf, upstream base revision bumps
+# auto-detach with detached_base_updated, bad sha256 / bad GGUF magic / escaping symlinks
+# auto-detach with invalid_checksum, and removing active.gguf (Undo) boots cleanly on base.
+shipped_cat = a.load_catalog_dir(os.environ["ENGINE_ROOT"])
+dec_rid = "ghost-decision-0.8b"
+dec_recipe = copy.deepcopy(shipped_cat.recipes[dec_rid])
+dec_rt = copy.deepcopy(shipped_cat.runtimes[dec_recipe["runtime"]])
+dec_variant = dec_recipe["variant"][0]
+dec_cpu = a.cpu_device(cpu_only_profile)
+dec_roles = {"model": "ghost-decision-0.8b-Q8_0.gguf"}
+dec_fileset = "c" * 16
+dec_base_rev = a.primary_model_revision(dec_recipe)
+check("ghost-decision-0.8b primary model revision resolves from recipe", len(dec_base_rev) == 40)
+check("llamacpp recipes cannot inject raw --lora through server.args",
+      any("--lora is set by Omarchy" in e for e in a.validate_recipe(
+        dec_rid, dict(dec_recipe, server={"args": ["--lora", "/tmp/x.gguf"]}), {"llamacpp-cpu": dec_rt})))
+
+dec_adapter_dir = Path(a.adapter_dir(dec_rid))
+dec_adapter_dir.mkdir(parents=True, exist_ok=True)
+lora_bytes = b"GGUF\x03\x00\x00\x00ghost-decision-lora-r8"
+lora_sha = hashlib.sha256(lora_bytes).hexdigest()
+vault_file = dec_adapter_dir / "lora-run-001.gguf"
+vault_file.write_bytes(lora_bytes)
+active_link = dec_adapter_dir / "active.gguf"
+active_link.symlink_to(vault_file.name)
+active_meta = dec_adapter_dir / "active.json"
+active_meta.write_text(json.dumps({
+  "sha256": lora_sha,
+  "base_revision": dec_base_rev,
+  "run_id": "run-001",
+}))
+
+dec_manifest = {
+  "schema": 1,
+  "recipe_id": dec_rid,
+  "runtime_id": dec_recipe["runtime"],
+  "profile": cpu_only_profile,
+  "gpu": "cpu",
+  "variant": dec_variant,
+  "recipe": dec_recipe,
+  "runtime": dec_rt,
+  "image": dec_rt["image"],
+  "files": [{"dest": dec_roles["model"], "size": 1024, "sha256": "d" * 64}],
+  "roles": dec_roles,
+  "fileset": dec_fileset,
+}
+a.save_model(dec_manifest, started=False)
+
+# (a) Valid symlinked active.gguf + matching base_revision & sha256.
+_, lora_argv, _, _ = a.server_invocation(dec_rt, dec_recipe, dec_variant, dec_roles, dec_rid)
+lora_unit = a.render_container(dec_rid, dec_recipe, dec_rt, dec_variant, dec_roles, dec_cpu, dec_fileset)
+expected_vol = f"Volume=%h/.local/state/omarchy/agent-local/adapters/{dec_rid}/lora-run-001.gguf:/adapters/active.gguf:ro"
+check("valid user LoRA symlink mounts resolved GGUF read-only at /adapters/active.gguf:ro",
+      expected_vol in lora_unit.splitlines(), lora_unit)
+check("valid user LoRA passes --lora /adapters/active.gguf to llama-server",
+      any(lora_argv[i:i + 2] == ["--lora", "/adapters/active.gguf"] for i in range(len(lora_argv)))
+      and '"--lora" "/adapters/active.gguf"' in lora_unit, repr(lora_argv))
+check("active user LoRA does not trigger a spurious catalog pending_update",
+      a.pending_update(dec_manifest, shipped_cat, cpu_only_profile) is None)
+if generator:
+  qdir = Path(a.quadlet_dir())
+  qdir.mkdir(parents=True, exist_ok=True)
+  qfile = qdir / f"{a.unit_base(dec_rid)}.container"
+  qfile.write_text(lora_unit)
+  (qdir / a.NETWORK_UNIT).write_text(a.render_network())
+  qres = subprocess.run([generator, "--user", "--dryrun"],
+                        env=dict(os.environ, QUADLET_UNIT_DIRS=str(qdir)),
+                        capture_output=True, text=True)
+  check("Podman Quadlet generator accepts --lora container unit", qres.returncode == 0, qres.stdout + qres.stderr)
+  qfile.unlink(missing_ok=True)
+
+with patch.object(a, "known_models", return_value=[dec_rid]), patch.object(a, "installing_models", return_value=[]), \
+     patch.object(a, "unit_props", return_value={"ActiveState": "active"}), \
+     patch.object(a, "publish_shares"), patch.object(a, "sync_pi_extension"):
+  a.write_status(shipped_cat, cpu_only_profile)
+status_json = json.loads(Path(a.state_dir(), "status.json").read_text())
+check("status.json reports active LoRA metadata",
+      status_json["models"][dec_rid].get("lora") == {
+        "status": "active",
+        "sha256": lora_sha,
+        "run_id": "run-001",
+        "base_revision": dec_base_rev,
+      }, json.dumps(status_json["models"][dec_rid].get("lora")))
+
+# (b) Upstream base revision bump in recipe auto-detaches --lora cleanly with detached_base_updated.
+bumped_rev = "e" * 40
+bumped_recipe = copy.deepcopy(dec_recipe)
+bumped_recipe["artifacts"][0]["revision"] = bumped_rev
+bumped_unit = a.render_container(dec_rid, bumped_recipe, dec_rt, dec_variant, dec_roles, dec_cpu, dec_fileset)
+check("upstream base revision bump auto-detaches --lora and adapter mount",
+      "/adapters/active.gguf" not in bumped_unit and "--lora" not in bumped_unit, bumped_unit)
+a.save_model(dict(dec_manifest, recipe=bumped_recipe), started=False)
+with patch.object(a, "known_models", return_value=[dec_rid]), patch.object(a, "installing_models", return_value=[]), \
+     patch.object(a, "unit_props", return_value={"ActiveState": "active"}), \
+     patch.object(a, "publish_shares"), patch.object(a, "sync_pi_extension"):
+  a.write_status(shipped_cat, cpu_only_profile)
+bumped_lora = json.loads(Path(a.state_dir(), "status.json").read_text())["models"][dec_rid].get("lora")
+check("status.json publishes detached_base_updated when base revision moves ahead",
+      bumped_lora == {
+        "status": "detached_base_updated",
+        "base_revision": dec_base_rev,
+        "model_revision": bumped_rev,
+        "run_id": "run-001",
+      }, json.dumps(bumped_lora))
+a.save_model(dec_manifest, started=False)
+
+# (c) Bad sha256, non-GGUF magic, escaping symlink, and malformed active.json auto-detach cleanly.
+active_meta.write_text(json.dumps({
+  "sha256": "f" * 64,
+  "base_revision": dec_base_rev,
+  "run_id": "run-bad-sha",
+}))
+bad_sha_unit = a.render_container(dec_rid, dec_recipe, dec_rt, dec_variant, dec_roles, dec_cpu, dec_fileset)
+check("mismatched sha256 auto-detaches --lora without bricking unit generation",
+      "/adapters/active.gguf" not in bad_sha_unit and "--lora" not in bad_sha_unit, bad_sha_unit)
+with patch.object(a, "known_models", return_value=[dec_rid]), patch.object(a, "installing_models", return_value=[]), \
+     patch.object(a, "unit_props", return_value={"ActiveState": "active"}), \
+     patch.object(a, "publish_shares"), patch.object(a, "sync_pi_extension"):
+  a.write_status(shipped_cat, cpu_only_profile)
+bad_sha_lora = json.loads(Path(a.state_dir(), "status.json").read_text())["models"][dec_rid].get("lora")
+check("status.json reports invalid_checksum on sha256 mismatch",
+      bad_sha_lora == {
+        "status": "invalid_checksum",
+        "base_revision": dec_base_rev,
+        "run_id": "run-bad-sha",
+      }, json.dumps(bad_sha_lora))
+
+not_gguf = b"NOTG\x00\x00\x00\x00corrupt"
+bad_magic_file = dec_adapter_dir / "bad-magic.gguf"
+bad_magic_file.write_bytes(not_gguf)
+active_link.unlink()
+active_link.symlink_to(bad_magic_file.name)
+active_meta.write_text(json.dumps({"sha256": hashlib.sha256(not_gguf).hexdigest(), "base_revision": dec_base_rev}))
+check("non-GGUF magic auto-detaches with invalid_checksum even if sha256 matches",
+      a.resolve_user_lora(dec_rid, dec_recipe, dec_rt) == (None, {"status": "invalid_checksum", "base_revision": dec_base_rev}))
+
+outside_gguf = Path(a.state_dir()) / "outside.gguf"
+outside_gguf.write_bytes(lora_bytes)
+active_link.unlink()
+active_link.symlink_to(outside_gguf)
+active_meta.write_text(json.dumps({"sha256": lora_sha, "base_revision": dec_base_rev}))
+check("symlink escaping adapters/<recipe_id>/ is refused and auto-detached",
+      a.resolve_user_lora(dec_rid, dec_recipe, dec_rt) == (None, {"status": "invalid_checksum", "base_revision": dec_base_rev}))
+outside_gguf.unlink()
+
+active_link.unlink()
+active_link.write_bytes(lora_bytes)
+active_meta.write_text("{not-json")
+check("corrupt active.json auto-detaches with invalid_metadata",
+      a.resolve_user_lora(dec_rid, dec_recipe, dec_rt) == (None, {"status": "invalid_metadata"}))
+
+# Restore valid direct active.gguf file, verify restart picks up the newly swapped adapter,
+# then (d) remove active.gguf (Undo to base) and verify restart re-renders without --lora.
+active_meta.write_text(json.dumps({"sha256": lora_sha, "base_revision": dec_base_rev, "run_id": "run-002"}))
+base_only_unit = a.render_container(dec_rid, dec_recipe, dict(dec_rt, inputs={k: v for k, v in dec_rt["inputs"].items() if k != "lora"}),
+                                    dec_variant, dec_roles, dec_cpu, dec_fileset).replace(
+                                      f"Volume=%h/.local/state/omarchy/agent-local/adapters/{dec_rid}/active.gguf:/adapters/active.gguf:ro\n", "")
+a.write_atomic(a.quadlet_path(dec_rid), base_only_unit)
+with patch.object(a, "load_catalog", return_value=shipped_cat), \
+     patch.object(a, "machine_profile", return_value=cpu_only_profile), \
+     patch.object(a, "known_models", return_value=[dec_rid]), \
+     patch.object(a, "installing_models", return_value=[]), \
+     patch.object(a, "unit_active", side_effect=[True, False]), \
+     patch.object(a, "stop_unit", return_value=SimpleNamespace(returncode=0)) as stopped_dec, \
+     patch.object(a, "repair_unit_hooks"), patch.object(a, "evict_idle_weights"), \
+     patch.object(a, "check_headroom", return_value=(32, 0)), patch.object(a, "free_memory", return_value=(31, 0)), \
+     patch.object(a, "ensure_image"), patch.object(a, "ensure_key", return_value="test-key"), \
+     patch.object(a, "unit_props", return_value={"ActiveState": "inactive"}), \
+     patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=0)), \
+     patch.object(a, "publish_shares"), patch.object(a, "sync_pi_extension"):
+  check("restart stops a running decision unit and reloads with the active LoRA",
+        a.cmd_restart([dec_rid]) == 0 and stopped_dec.called)
+reloaded_unit = Path(a.quadlet_path(dec_rid)).read_text()
+check("restart writes the updated Quadlet unit with --lora /adapters/active.gguf",
+      f"Volume=%h/.local/state/omarchy/agent-local/adapters/{dec_rid}/active.gguf:/adapters/active.gguf:ro" in reloaded_unit
+      and '"--lora" "/adapters/active.gguf"' in reloaded_unit, reloaded_unit)
+
+# (d) Undo: removing active.gguf (even while active.json and vault files stay) boots without --lora.
+active_link.unlink()
+undo_unit = a.render_container(dec_rid, dec_recipe, dec_rt, dec_variant, dec_roles, dec_cpu, dec_fileset)
+check("removing active.gguf (Undo to base) boots without --lora or adapter volume",
+      "/adapters/active.gguf" not in undo_unit and "--lora" not in undo_unit, undo_unit)
+with patch.object(a, "load_catalog", return_value=shipped_cat), \
+     patch.object(a, "machine_profile", return_value=cpu_only_profile), \
+     patch.object(a, "known_models", return_value=[dec_rid]), \
+     patch.object(a, "installing_models", return_value=[]), \
+     patch.object(a, "unit_active", side_effect=[True, False]), \
+     patch.object(a, "stop_unit", return_value=SimpleNamespace(returncode=0)), \
+     patch.object(a, "repair_unit_hooks"), patch.object(a, "evict_idle_weights"), \
+     patch.object(a, "check_headroom", return_value=(32, 0)), patch.object(a, "free_memory", return_value=(31, 0)), \
+     patch.object(a, "ensure_image"), patch.object(a, "ensure_key", return_value="test-key"), \
+     patch.object(a, "unit_props", return_value={"ActiveState": "inactive"}), \
+     patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=0)), \
+     patch.object(a, "publish_shares"), patch.object(a, "sync_pi_extension"):
+  check("restart after Undo rewrites the Quadlet unit without --lora", a.cmd_restart([dec_rid]) == 0)
+after_undo_unit = Path(a.quadlet_path(dec_rid)).read_text()
+after_undo_status = json.loads(Path(a.state_dir(), "status.json").read_text())["models"][dec_rid]
+check("Quadlet unit and status.json return cleanly to base model after Undo",
+      "/adapters/active.gguf" not in after_undo_unit and "--lora" not in after_undo_unit
+      and "lora" not in after_undo_status, after_undo_unit)
+
+# XDG_STATE_HOME override: matches for-you & ghostd adapter writer paths when absolute,
+# ignores relative XDG_STATE_HOME per XDG Base Directory spec, and mounts cleanly outside $HOME.
+with tempfile.TemporaryDirectory() as xdg_tmp:
+  xdg_adapter_dir = Path(xdg_tmp) / "omarchy" / "agent-local" / "adapters" / dec_rid
+  xdg_adapter_dir.mkdir(parents=True, exist_ok=True)
+  xdg_gguf = xdg_adapter_dir / "active.gguf"
+  xdg_gguf.write_bytes(lora_bytes)
+  (xdg_adapter_dir / "active.json").write_text(json.dumps({
+    "sha256": lora_sha,
+    "base_revision": dec_base_rev,
+    "run_id": "run-xdg",
+  }))
+  with patch.dict(os.environ, {"XDG_STATE_HOME": xdg_tmp}):
+    check("adapters_dir honors absolute XDG_STATE_HOME",
+          a.adapter_dir(dec_rid) == str(xdg_adapter_dir), a.adapter_dir(dec_rid))
+    xdg_unit = a.render_container(dec_rid, dec_recipe, dec_rt, dec_variant, dec_roles, dec_cpu, dec_fileset)
+    check("render_container mounts resolved XDG_STATE_HOME adapter outside $HOME",
+          f"Volume={os.path.realpath(xdg_gguf)}:/adapters/active.gguf:ro" in xdg_unit.splitlines()
+          and '"--lora" "/adapters/active.gguf"' in xdg_unit, xdg_unit)
+    _, xdg_info = a.resolve_user_lora(dec_rid, dec_recipe, dec_rt)
+    check("resolve_user_lora reports active run_id from XDG_STATE_HOME",
+          xdg_info == {"status": "active", "sha256": lora_sha, "run_id": "run-xdg", "base_revision": dec_base_rev},
+          json.dumps(xdg_info))
+  with patch.dict(os.environ, {"XDG_STATE_HOME": "relative/state"}):
+    check("adapters_dir ignores relative XDG_STATE_HOME and falls back to state_dir()",
+          a.adapters_dir() == os.path.join(a.state_dir(), "adapters"), a.adapters_dir())
 PY
 python3 -m unittest discover -s "$ROOT/tests" -p "test_mirror_*.py" -v

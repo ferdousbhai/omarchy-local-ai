@@ -21,6 +21,7 @@ review = "reviews/llamacpp-cuda-4698db9b2c3e.toml"
 
 [inputs]
 model = { arg = "--model" }
+lora = { arg = "--lora" }
 ctx = { arg = "--ctx-size" }
 alias = { arg = "--alias" }
 key = { file_arg = "--api-key-file" }

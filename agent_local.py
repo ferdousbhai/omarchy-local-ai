@@ -2768,9 +2768,145 @@ def _quote(value):
   return f'"{escaped}"'
 
 
+CONTAINER_ADAPTER_PATH = "/adapters/active.gguf"
+GGUF_MAGIC = b"GGUF"
+ADAPTER_RELPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_ADAPTER_DIGEST_CACHE = {}
+
+
+def adapters_dir():
+  current_state = state_dir()
+  default_state = os.path.join(home(), ".local", "state", "omarchy", "agent-local")
+  xdg = os.environ.get("XDG_STATE_HOME", "")
+  if xdg.startswith("/") and current_state == default_state:
+    return os.path.join(xdg, "omarchy", "agent-local", "adapters")
+  return os.path.join(current_state, "adapters")
+
+
+def adapter_dir(rid):
+  return os.path.join(adapters_dir(), rid)
+
+
+def primary_model_revision(recipe):
+  """The 40-hex commit revision of a recipe's primary model artifact."""
+  artifacts = (recipe or {}).get("artifacts")
+  if not isinstance(artifacts, list):
+    return ""
+  for artifact in artifacts:
+    if isinstance(artifact, dict) and "model" in artifact:
+      return str(artifact.get("revision") or "")
+  for artifact in artifacts:
+    if isinstance(artifact, dict) and artifact.get("revision"):
+      return str(artifact["revision"])
+  return ""
+
+
+def _runtime_supports_gguf_lora(runtime, runtime_id=""):
+  lora_input = ((runtime or {}).get("inputs") or {}).get("lora")
+  if isinstance(lora_input, dict):
+    return lora_input.get("arg") == "--lora"
+  return str(runtime_id).startswith("llamacpp") and "--lora" not in ((runtime or {}).get("reserved") or [])
+
+
+def _inspect_gguf_adapter(path):
+  try:
+    with open(path, "rb") as handle:
+      st = os.fstat(handle.fileno())
+      if not stat.S_ISREG(st.st_mode) or st.st_size < len(GGUF_MAGIC):
+        return False, ""
+      cache_key = (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+      cached = _ADAPTER_DIGEST_CACHE.get(cache_key)
+      if cached is not None:
+        return cached
+      head = handle.read(len(GGUF_MAGIC))
+      if head != GGUF_MAGIC:
+        result = (False, "")
+      else:
+        digest = hashlib.sha256(head)
+        while chunk := handle.read(2 * 2**20):
+          digest.update(chunk)
+        result = (True, digest.hexdigest())
+      if len(_ADAPTER_DIGEST_CACHE) >= 64:
+        _ADAPTER_DIGEST_CACHE.clear()
+      _ADAPTER_DIGEST_CACHE[cache_key] = result
+      return result
+  except OSError:
+    return False, ""
+
+
+def resolve_user_lora(rid, recipe, runtime=None, runtime_id=""):
+  """Inspect $STATE_DIR/adapters/<rid>/{active.gguf,active.json} for a GGUF LoRA overlay.
+  Returns (resolved_host_path_or_None, status_dict_or_None). Never raises: any mismatch or
+  corruption auto-detaches so the base model still boots cleanly."""
+  if not isinstance(rid, str) or not ID_RE.match(rid) or not _runtime_supports_gguf_lora(runtime, runtime_id):
+    return None, None
+  folder = adapter_dir(rid)
+  gguf_link = os.path.join(folder, "active.gguf")
+  if not os.path.lexists(gguf_link):
+    return None, None
+  meta_path = os.path.join(folder, "active.json")
+  real_folder = os.path.realpath(folder)
+  real_meta = os.path.realpath(meta_path)
+  if not (real_meta.startswith(real_folder + os.sep) and os.path.isfile(real_meta)):
+    return None, {"status": "invalid_metadata"}
+  try:
+    with open(real_meta, encoding="utf-8") as handle:
+      meta = json.load(handle)
+  except (OSError, UnicodeDecodeError, ValueError):
+    return None, {"status": "invalid_metadata"}
+  if not isinstance(meta, dict):
+    return None, {"status": "invalid_metadata"}
+  run_id = meta["run_id"] if isinstance(meta.get("run_id"), str) else None
+  raw_base_rev = meta.get("base_revision")
+  if raw_base_rev is not None and not isinstance(raw_base_rev, str):
+    return None, {"status": "invalid_metadata"}
+  base_rev = (raw_base_rev or "").strip()
+  current_rev = primary_model_revision(recipe)
+  if base_rev and base_rev != current_rev:
+    info = {"status": "detached_base_updated", "base_revision": base_rev}
+    if current_rev:
+      info["model_revision"] = current_rev
+    if run_id is not None:
+      info["run_id"] = run_id
+    return None, info
+  real_gguf = os.path.realpath(gguf_link)
+  rel_target = os.path.relpath(real_gguf, real_folder) if real_gguf.startswith(real_folder + os.sep) else ""
+  real_home = os.path.realpath(home())
+  mount_target = os.path.relpath(real_gguf, real_home) if real_gguf.startswith(real_home + os.sep) else real_gguf
+  raw_sha = meta.get("sha256")
+  expected_sha = None
+  sha_malformed = False
+  if raw_sha is not None:
+    if isinstance(raw_sha, str) and SHA256_RE.fullmatch(raw_sha.strip().lower()):
+      expected_sha = raw_sha.strip().lower()
+    else:
+      sha_malformed = True
+  valid_gguf, actual_sha = (False, "")
+  if rel_target and ADAPTER_RELPATH_RE.fullmatch(rel_target) and not CONTROL_RE.search(real_gguf) and ":" not in mount_target:
+    valid_gguf, actual_sha = _inspect_gguf_adapter(real_gguf)
+  if sha_malformed or not valid_gguf or (expected_sha is not None and actual_sha != expected_sha):
+    info = {"status": "invalid_checksum"}
+    if base_rev:
+      info["base_revision"] = base_rev
+    if run_id is not None:
+      info["run_id"] = run_id
+    return None, info
+  info = {"status": "active", "sha256": actual_sha, "run_id": run_id}
+  if base_rev:
+    info["base_revision"] = base_rev
+  return real_gguf, info
+
+
 def server_invocation(runtime, recipe, variant, roles, rid):
   """Returns (entrypoint, argv, env) with the key as KEY_PLACEHOLDER when it's an argument."""
-  inputs = runtime["inputs"]
+  user_lora, _ = resolve_user_lora(rid, recipe, runtime)
+  inputs = dict(runtime["inputs"])
+  if user_lora and "lora" not in inputs:
+    inputs["lora"] = {"arg": "--lora"}
+  catalog_lora = None
+  if roles.get("lora"):
+    lora_arg = (inputs.get("lora") or {}).get("arg")
+    catalog_lora = posixpath.dirname(f"/models/{roles['lora']}") if lora_arg == "--lora-model-dir" else f"/models/{roles['lora']}"
   values = {
     # A paired runtime may serve a folder its prepare step made (the checkpoint linked, beside
     # files the release lacks) instead of the file set itself.
@@ -2780,8 +2916,8 @@ def server_invocation(runtime, recipe, variant, roles, rid):
     "vae": f"/models/{roles['vae']}" if roles.get("vae") else None,
     # A video model's sound, decoded beside its frames.
     "audio_vae": f"/models/{roles['audio_vae']}" if roles.get("audio_vae") else None,
-    # A LoRA the model is run with, which sd-server finds in the folder holding it.
-    "lora": posixpath.dirname(f"/models/{roles['lora']}") if roles.get("lora") else None,
+    # A user GGUF adapter overlay, or a catalog LoRA (sd-server takes the folder holding it).
+    "lora": CONTAINER_ADAPTER_PATH if user_lora else catalog_lora,
     "ctx": str(variant["ctx"]) if variant.get("ctx") else None,
     "alias": rid,
     "key": KEY_PLACEHOLDER,
@@ -2854,6 +2990,7 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
   if not ID_RE.match(rid) or not IMAGE_RE.match(runtime["image"]) or not isinstance(fileset, str) or not FILESET_RE.fullmatch(fileset):
     raise LocalError("Refusing an invalid recipe id, image reference or file set")
   entrypoint, argv, env, _ = server_invocation(runtime, recipe, variant, roles, rid)
+  user_lora, _ = resolve_user_lora(rid, recipe, runtime)
   run = runtime.get("run", {})
   key_mapping = runtime["inputs"]["key"]
   pair = runtime.get("pair")
@@ -2895,6 +3032,11 @@ def render_container(rid, recipe, runtime, variant, roles, gpu, fileset):
       f"PublishPort=127.0.0.1:{port}:{runtime['port']}",
       f"Volume={model_base}/{fileset}:/models:ro",
     ]
+  if user_lora:
+    real_home = os.path.realpath(home())
+    adapter_host = (os.path.join("%h", _systemd_escape(os.path.relpath(user_lora, real_home)))
+                    if user_lora.startswith(real_home + os.sep) else _systemd_escape(user_lora))
+    lines.append(f"Volume={adapter_host}:{CONTAINER_ADAPTER_PATH}:ro")
   if "file_arg" in key_mapping:
     lines.append(f"Secret={SECRET},type=mount,target={KEY_FILE},mode=0600")
   else:
@@ -5334,6 +5476,7 @@ def model_record(rid, manifest, profile):
   except LocalError:
     model_gpu = {}
   memory_kind = "vram" if (discrete_gpu(model_gpu) and manifest["variant"]["peak_gpu_gib"] > 0) else "ram"
+  _, lora_info = resolve_user_lora(rid, recipe, manifest.get("runtime"), manifest.get("runtime_id", ""))
   return {
     # Why the last start failed, shown where the progress bar was.
     "error": error,
@@ -5350,6 +5493,7 @@ def model_record(rid, manifest, profile):
     # An image model that edits by instruction.
     "edit": bool(recipe.get("edit")),
     **({"vocals": bool(recipe.get("vocals", True))} if recipe_kind(recipe) == "music" else {}),
+    **({"lora": lora_info} if lora_info is not None else {}),
     "name": recipe.get("name", rid),
     "vendor": vendor,
     "runtime": manifest["runtime_id"],
@@ -6014,6 +6158,24 @@ def cmd_hold(argv):
   return 0
 
 
+def cmd_restart(argv):
+  parser = argparse.ArgumentParser(prog="omarchy models restart")
+  parser.add_argument("recipe", nargs="?", help="the model to restart (default: the last one started)")
+  parser.add_argument("--make-room", action="store_true", help="stop running models if needed to free memory")
+  args = parser.parse_args(argv)
+  catalog = load_catalog()
+  profile = machine_profile()
+  with Lock():
+    manifest = resolve_model(args.recipe)
+    rid = manifest["recipe_id"]
+    if unit_active(rid):
+      write_status(catalog, profile, {rid: "deactivating"})
+      started = time.time()
+      stop_unit(rid)
+      write_atomic(stop_seconds_path(rid), f"{time.time() - started:.1f}\n")
+    return _start(argparse.Namespace(recipe=rid, make_room=args.make_room), catalog, profile)
+
+
 def cmd_start(argv):
   parser = argparse.ArgumentParser(prog="omarchy models start")
   parser.add_argument("recipe", nargs="?", help="the model to start (default: the last one started)")
@@ -6060,12 +6222,16 @@ def _start(args, catalog, profile):
     if manifest.get("image"):
       ensure_image(manifest["image"])
     voice_setup = "# Running a Voice memory variant\n"
-    if variant != manifest["variant"] or _read(quadlet_path(rid)).startswith(voice_setup):
-      require_idle_voice_unit(rid)
+    current_unit = _read(quadlet_path(rid))
+    adapter_touched = os.path.isdir(adapter_dir(rid)) or CONTAINER_ADAPTER_PATH in current_unit
+    if variant != manifest["variant"] or current_unit.startswith(voice_setup) or adapter_touched:
       container = render_container(rid, manifest["recipe"], manifest["runtime"], variant,
                                    manifest["roles"], gpu, manifest["fileset"])
-      # Keep the live unit's variant for systemd restarts. The next text start restores the saved setup.
-      write_unit_files(rid, (voice_setup if variant != manifest["variant"] else "") + container)
+      target_unit = (voice_setup if variant != manifest["variant"] else "") + container
+      if variant != manifest["variant"] or current_unit.startswith(voice_setup) or target_unit.strip() != current_unit:
+        require_idle_voice_unit(rid)
+        # Keep the live unit's variant for systemd restarts. The next text start restores the saved setup.
+        write_unit_files(rid, target_unit)
     write_pair_setup(dict(manifest, variant=variant))
   except LocalError as error:
     record_error(rid, error.short)
@@ -8133,6 +8299,7 @@ COMMANDS = {
   "list": cmd_list,
   "status": cmd_status,
   "start": cmd_start,
+  "restart": cmd_restart,
   "stop": cmd_stop,
   "hold": cmd_hold,
   "update": cmd_update,
@@ -8162,6 +8329,7 @@ SUMMARIES = {
   "list": "List recipes and which fit this machine",
   "status": "Show the models that are set up, and whether a better one is recommended",
   "start": "Start a model that's set up, the last one started by default",
+  "restart": "Restart a model that's set up, reloading any updated adapter",
   "stop": "Stop a model, or every running one",
   "hold": "Hold models as in use until standard input closes",
   "update": "Update a model that's set up to the catalog's runtime, weights and settings",
