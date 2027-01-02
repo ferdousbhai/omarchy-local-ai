@@ -1,0 +1,31 @@
+# Ghost Agent E2B: 3.18 GiB Q4_K_M + 940 MiB F16 vision mmproj multimodal local 3-tool assistant
+# (bash, edit_file, ask_question) for Ghost on 8+ GB computers. An Apache-2.0 BF16 LoRA fine-tune
+# of google/gemma-4-E2B-it trained on 1,869 zero-PII multi-turn trajectories (PLE/embeddings/vision/audio frozen).
+name = "Ghost Agent E2B"
+vendor = "omarchy"
+runtime = "llamacpp-cpu"
+architecture = "dense"
+input = ["text", "image"]
+# What a setup downloads: the Q4_K_M weights plus the frozen F16 multimodal projector.
+download_gib = 4.10
+
+[[hardware]]
+gpu = "cpu"
+measured = "measurements/ghost-agent-e2b-cpu.toml"
+
+[[artifacts]]
+repo = "ferdous/ghost-agent-e2b-GGUF"
+revision = "11296997d247e4ed8b40ee11ed2ed9bda5aa1edf"
+license = "apache-2.0"
+files = ["ghost-agent-e2b-Q4_K_M.gguf", "mmproj-ghost-agent-e2b-F16.gguf"]
+model = "ghost-agent-e2b-Q4_K_M.gguf"
+
+# Keep Gemma 4's default --jinja thinking mode ON (disabling thinking regresses tool safety).
+[server]
+args = ["--jinja", "--flash-attn", "on", "--parallel", "1", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--mmproj", "/models/mmproj-ghost-agent-e2b-F16.gguf"]
+
+# Measured: 5.67 GiB peak RSS at 16K context with q8_0 KV cache (3.18 GiB weights + 0.92 GiB mmproj included).
+[[variant]]
+ctx = 16384
+peak_ram_gib = 6
+peak_gpu_gib = 0

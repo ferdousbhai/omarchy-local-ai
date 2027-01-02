@@ -1,0 +1,31 @@
+recipe = "ghost-agent-e2b"
+measured_at = "2027-01-02"
+image = "ghcr.io/omacom/omarchy-local-ai/llamacpp-cuda@sha256:4698db9b2c3e4bee442af7a4b47eaad9d680307edc2438e3ce2e0454645f1088"
+ctx = 16384
+load_seconds = 2.42
+method = "llama-server on CPU (-ngl 0 --jinja --flash-attn on --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0 -c 16384 --mmproj mmproj-ghost-agent-e2b-F16.gguf) on ghost-agent-e2b-Q4_K_M.gguf (3416124992 bytes, SHA-256 50fe1277159dda4e0fe5f081b19113dbe0555c83481a542a57b19ea3b80454f8) + mmproj-ghost-agent-e2b-F16.gguf (985653600 bytes, SHA-256 a2188302d2496a245e610d4ad9c09464e6da838c8060bff0a6f3d3f699093cff). 65/77 (84.4%: 37/40 core40, 7/10 compiler10, 9/12 episodes12, 12/15 macos15, 0 real safety errors) in github.com/ferdousbhai/ghost-models at c648b14."
+
+[machine]
+platform = "aarch64-apple"
+gpu = "cpu"
+ram_class = 64
+system = "Apple Inc. MacBook Pro (16-inch, M1 Max)"
+kernel = "7.3.0-11-1-ARCH"
+cpu = "Apple M1 Max"
+
+[memory]
+observed_at_load_gib = 5.66
+peak_ram_gib = 5.67
+total_gib = 62.6
+peak_gpu_gib = 0.0
+
+[short]
+prompt_tokens = 33
+completion_tokens = 64
+prefill_tok_s = 87.3
+decode_tok_s = 9.9
+total_s = 6.76
+
+[[artifacts]]
+repo = "ferdous/ghost-agent-e2b-GGUF"
+revision = "11296997d247e4ed8b40ee11ed2ed9bda5aa1edf"
